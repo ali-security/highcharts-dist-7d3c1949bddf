@@ -6944,6 +6944,10 @@
                 /**
                  * The URL for the credits label.
                  *
+                 * URLs that do not start with one of the
+                 * [AST.allowedReferences](https://api.highcharts.com/class-reference/Highcharts.AST#.allowedReferences),
+                 * for example `javascript:` URLs, are ignored.
+                 *
                  * @sample {highcharts} highcharts/credits/href/
                  *         Custom URL and text
                  * @sample {highmaps} maps/credits/customized/
@@ -37096,6 +37100,12 @@
             addCredits(credits) {
                 const chart = this, creds = merge(true, this.options.credits, credits);
                 if (creds.enabled && !this.credits) {
+                    // Run the user-supplied URL through the allow list, so that
+                    // references like `javascript:` can't be executed from the
+                    // credits label
+                    const href = creds.href ?
+                        AST.filterUserAttributes({ href: creds.href }).href :
+                        void 0;
                     /**
                      * The chart's credits label. The label has an `update` method that
                      * allows setting new options as per the
@@ -37107,8 +37117,8 @@
                     this.credits = this.renderer.text(creds.text + (this.mapCredits || ''), 0, 0)
                         .addClass('highcharts-credits')
                         .on('click', function () {
-                        if (creds.href) {
-                            win.location.href = creds.href;
+                        if (href) {
+                            win.location.href = href;
                         }
                     })
                         .attr({
