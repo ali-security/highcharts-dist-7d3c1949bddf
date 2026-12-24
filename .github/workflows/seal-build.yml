@@ -1,0 +1,182 @@
+# Seal build for the highcharts npm package (highcharts-dist repo).
+#
+# highcharts-dist holds the compiled distribution that is published to npm
+# as-is; it has no CI, no build step and no tests of its own. The source
+# repository (highcharts/highcharts) owns the unit-test suite. This workflow:
+#   1. packs the npm tarball from this repo with the release toolchain
+#      (Node 20.10.0 / npm 10.2.3), and
+#   2. runs upstream's own test suites (Karma/QUnit unit tests in headless
+#      Chrome, as in upstream's highcharts-headless.yml, plus the ts-node
+#      unit tests) from highcharts/highcharts at the matching v11.4.8 commit,
+#      against the *.src.js files shipped in THIS repo (copied into the
+#      test harness's code/ directory instead of rebuilding from TypeScript).
+name: Seal build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space/comma separated unit-test sample paths (e.g. unit-tests/svgrenderer/xss); empty runs the full suite'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Pack and test (Node 20.10.0)
+    # Upstream's headless test job ran on ubuntu-latest, which was 22.04 at
+    # the 11.4.8 release; pixel-position tests depend on its font metrics.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout highcharts-dist
+        uses: actions/checkout@v4
+        with:
+          path: dist
+
+      - name: Checkout highcharts source repo (test suite) at v11.4.8
+        uses: actions/checkout@v4
+        with:
+          repository: highcharts/highcharts
+          ref: 5468b76e66f926ae8d967b6265a0c0276e492a8c
+          path: hc
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.10.0'
+          cache: 'npm'
+          cache-dependency-path: hc/package-lock.json
+
+      # Chrome stable at the 11.4.8 release (Aug 2024) was 128. The runner's
+      # current Chrome no longer falls back to SwiftShader WebGL (boost module
+      # tests) and closes the headless AudioContext (sonification), which
+      # breaks unrelated tests with global failures.
+      - name: Install Chrome 128 (release-time stable)
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: 128
+          install-dependencies: true
+
+      # Ubuntu 24.04 AppArmor denies unprivileged user namespaces to Chrome
+      # binaries outside /opt/google/chrome ("No usable sandbox!").
+      - name: Allow Chrome sandbox (user namespaces)
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Toolchain info
+        run: |
+          node --version
+          npm --version
+          "${{ steps.chrome.outputs.chrome-path }}" --version
+          fc-match sans-serif
+          fc-match Arial
+          fc-match Helvetica
+
+      - name: Pack npm tarball
+        working-directory: dist
+        run: |
+          mkdir -p ../out
+          npm pack --pack-destination ../out
+          ls -l ../out
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: highcharts-npm
+          path: out/highcharts-*.tgz
+          if-no-files-found: error
+
+      - name: Install test harness dependencies
+        working-directory: hc
+        # The postinstall `gulp update-vendor` downloads rgbcolor.js from
+        # code.highcharts.com without a Referer header; that CDN now answers
+        # such requests with a "fair-usage policy" page, failing the task's
+        # sha256 check. Install without lifecycle scripts, rebuild the native
+        # deps that need theirs, then perform the same vendor copies/download
+        # (with a Referer and the same checksum) by hand.
+        env:
+          CYPRESS_INSTALL_BINARY: '0'
+        run: |
+          npm ci --ignore-scripts
+          npm rebuild canvas @swc/core
+          mkdir -p vendor
+          cp node_modules/jspdf/dist/jspdf.umd.js vendor/jspdf.src.js
+          cp node_modules/jspdf/dist/jspdf.umd.min.js vendor/jspdf.js
+          cp node_modules/svg2pdf.js/dist/svg2pdf.umd.js vendor/svg2pdf.src.js
+          cp node_modules/svg2pdf.js/dist/svg2pdf.umd.min.js vendor/svg2pdf.js
+          cp node_modules/moment/min/moment.min.js vendor/moment.js
+          cp node_modules/moment-timezone/builds/moment-timezone-with-data-2012-2022.js vendor/moment-timezone-with-data-2012-2022.js
+          cp node_modules/requirejs/require.js vendor/require.js
+          cp node_modules/proj4/dist/proj4.js vendor/proj4.js
+          cp node_modules/jquery/dist/jquery.min.js vendor/jquery.js
+          cp node_modules/topojson-client/dist/topojson-client.min.js vendor/topojson-client.min.js
+          curl -fsSL -H "Referer: https://www.highcharts.com/" -o vendor/rgbcolor.js https://code.highcharts.com/lib/rgbcolor.js
+          echo "44e5e565ddfb294672a214bfdb021ddb31e324d734979571cc2c4285ff34e724  vendor/rgbcolor.js" | sha256sum -c -
+
+      # Regression tests that sealed security patches port from upstream fix
+      # commits. The upstream suite is checked out at the release commit, so
+      # these live under .github/seal-tests/ (kept out of the npm tarball and
+      # of the staged code/) and are appended to the matching upstream sample.
+      - name: Add seal regression tests
+        run: |
+          if [ -d dist/.github/seal-tests ]; then
+            cd dist/.github/seal-tests
+            find . -type f -name '*.js' | sort | while read -r f; do
+              target="$GITHUB_WORKSPACE/hc/${f#./}"
+              mkdir -p "$(dirname "$target")"
+              printf '\n' >> "$target"
+              cat "$f" >> "$target"
+              echo "Appended seal test ${f#./} to hc/${f#./}"
+            done
+          fi
+
+      - name: Stage shipped distribution as the code under test
+        run: |
+          rm -rf hc/code
+          mkdir -p hc/code
+          tar -C dist --exclude=.git --exclude=.github -cf - . | tar -C hc/code -xf -
+          ls hc/code | head -50
+
+      - name: Run Node unit tests (ts-node)
+        working-directory: hc
+        run: npx ts-node test/ts-node-unit-tests/index.ts
+
+      - name: Run Karma unit tests (ChromeHeadless)
+        working-directory: hc
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          REAL_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          # Run Chrome with the 1280x1024 screen upstream's headless job set up
+          # (Xvfb). With the default 800x600 headless window, the
+          # breadcrumbs/buttons test's scrollablePlotArea (minHeight 1000)
+          # leaves the test page scrolled by 8px, which then breaks ~20 later
+          # tests that dispatch mouse events at hard-coded chart coordinates.
+          printf '#!/bin/sh\nexec "%s" --window-size=1280,1024 "$@"\n' "$REAL_CHROME" > "$RUNNER_TEMP/chrome-wrap.sh"
+          chmod +x "$RUNNER_TEMP/chrome-wrap.sh"
+          export CHROME_BIN="$RUNNER_TEMP/chrome-wrap.sh"
+          cat "$CHROME_BIN"
+          ARGS="--single-run --splitbrowsers ChromeHeadless --reporters dots"
+          if [ -n "$TEST_FILTER" ]; then
+            TESTS=$(echo "$TEST_FILTER" | tr ' ' ',' | tr -s ',')
+            echo "Running selected tests: $TESTS"
+            npx karma start test/karma-conf.js $ARGS --browsercount 1 --tests "$TESTS"
+          else
+            npx karma start test/karma-conf.js $ARGS
+          fi
+
+      - name: Skipped-test report
+        if: always()
+        working-directory: hc
+        run: |
+          echo "=== Tests skipped in the upstream source via QUnit.skip (reason = upstream comment above each, or the test is upstream-disabled) ==="
+          grep -rn -B3 "QUnit.skip" samples/unit-tests --include=demo.js
+          echo "=== Test samples excluded by upstream test/karma-conf.js 'exclude' list (upstream decision) ==="
+          grep -n "samples/unit-tests/" test/karma-conf.js | grep -v "demo.js\`"
